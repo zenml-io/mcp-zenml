@@ -1,9 +1,12 @@
 """
 Analytics module for ZenML MCP Server.
 
-Provides anonymous usage tracking via the ZenML Analytics Server to help improve
-the product. All analytics calls are best-effort and exception-safe - they will
-never affect MCP server functionality.
+Provides usage tracking via the ZenML Analytics Server to help improve the
+product. Events start out keyed by an anonymous install ID. Once the server is
+connected to ZenML (and ZenML's own analytics are on), they are keyed by the
+ZenML user it runs as, like the rest of ZenML's analytics. All analytics calls
+are best-effort and exception-safe - they will never affect MCP server
+functionality.
 """
 
 import atexit
@@ -62,14 +65,18 @@ ANALYTICS_QUEUE_MAXSIZE = 100
 ALLOWED_ANALYTICS_PROPERTIES = frozenset(
     {
         "action",
+        "client_id",
         "duration_ms",
         "error_type",
+        "external_user_id",
         "has_snapshot_id",
         "has_stack_override",
         "has_template_id",
         "http_status_code",
+        "install_id",
         "is_ci",
         "is_docker",
+        "is_service_account",
         "issues_count",
         "mcp_client_name",
         "mcp_client_version",
@@ -79,6 +86,7 @@ ALLOWED_ANALYTICS_PROPERTIES = frozenset(
         "profile",
         "python_version",
         "resource_type",
+        "server_id",
         "server_version",
         "session_id",
         "shutdown_reason",
@@ -111,6 +119,9 @@ _tools_used: set[str] = set()
 _user_id: str | None = None
 _init_attempted = False
 _init_failed = False
+# (ZenML user ID, identity properties), set once the ZenML client is connected;
+# see set_zenml_identity(). Replaced as a whole so readers need no lock.
+_zenml_identity: tuple[str, dict[str, Any]] | None = None
 _shutdown_registered = False
 _http_client: Any = None
 
@@ -159,7 +170,10 @@ def _as_uuid_str(value: str) -> str | None:
 
 
 def get_or_create_user_id() -> str:
-    """Get or create a stable anonymous user ID.
+    """Get or create the stable anonymous install ID.
+
+    Events use it as their user ID until set_zenml_identity() is called, and
+    always carry it as the `install_id` property.
 
     Priority:
     1. Environment variable ZENML_MCP_ANALYTICS_ID (must be valid UUID)
@@ -392,21 +406,31 @@ def _send_events(events: list[dict[str, Any]]) -> None:
 
 
 def _build_track_event(event_name: str, properties: dict[str, Any]) -> dict[str, Any]:
-    """Build a track event in analytics server format."""
+    """Build a track event in analytics server format.
+
+    The event is keyed by the ZenML user once known, else by the install ID,
+    and always carries `install_id` so both kinds of event can be linked.
+    """
+    install_id = get_or_create_user_id()
+    user_id, identity_properties = _zenml_identity or (install_id, {})
     return {
         "type": "track",
-        "user_id": get_or_create_user_id(),
+        "user_id": user_id,
         "event": event_name,
-        "properties": properties,
+        "properties": {
+            **properties,
+            **identity_properties,
+            "install_id": install_id,
+        },
         "debug": ANALYTICS_DEBUG,
     }
 
 
-def _build_identify_event(traits: dict[str, Any]) -> dict[str, Any]:
+def _build_identify_event(user_id: str, traits: dict[str, Any]) -> dict[str, Any]:
     """Build an identify event in analytics server format."""
     return {
         "type": "identify",
-        "user_id": get_or_create_user_id(),
+        "user_id": user_id,
         "traits": traits,
         "debug": ANALYTICS_DEBUG,
     }
@@ -427,18 +451,18 @@ def _get_traits() -> dict[str, Any]:
     }
 
 
-def _get_traits_hash() -> str:
-    """Get hash of current traits to detect changes."""
-    traits = _get_traits()
-    return hashlib.sha256(json.dumps(traits, sort_keys=True).encode()).hexdigest()[:16]
+def _should_identify(hash_file_name: str, payload: dict[str, Any]) -> bool:
+    """Check if `payload` changed since it was last identified.
 
-
-def _should_identify() -> bool:
-    """Check if we should send identify call (traits changed since last time)."""
+    The hash is kept in `hash_file_name` in the config directory, so a desktop
+    install identifies once per change instead of on every start.
+    """
     config_dir = _get_config_dir()
 
-    hash_file = config_dir / "traits_hash"
-    current_hash = _get_traits_hash()
+    hash_file = config_dir / hash_file_name
+    current_hash = hashlib.sha256(
+        json.dumps(payload, sort_keys=True).encode()
+    ).hexdigest()[:16]
 
     try:
         if hash_file.exists():
@@ -504,8 +528,9 @@ def _do_init_analytics() -> None:
         print("Analytics: dev mode (events logged, not sent)", file=sys.stderr)
         return
 
-    if _should_identify():
-        _send_events([_build_identify_event(_get_traits())])
+    traits = _get_traits()
+    if _should_identify("traits_hash", traits):
+        _send_events([_build_identify_event(get_or_create_user_id(), traits)])
 
 
 def init_analytics() -> None:
@@ -592,6 +617,64 @@ def set_client_info_once(
         return
 
 
+def set_zenml_identity(
+    user_id: str,
+    *,
+    server_id: str,
+    client_id: str | None = None,
+    external_user_id: str | None = None,
+    is_service_account: bool | None = None,
+) -> None:
+    """Key later events by the ZenML user this server is connected as.
+
+    This mirrors ZenML's own analytics: the user ID is the user's ID on that
+    ZenML server, and `server_id`, `client_id` and (on ZenML Pro)
+    `external_user_id` ride along as properties, so MCP usage lines up with the
+    rest of that user's ZenML activity. Events sent before the connection keep
+    the install ID; `install_id` on every event links the two.
+
+    Args:
+        user_id: The ZenML user's ID on the connected server.
+        server_id: The connected ZenML server's ID.
+        client_id: ZenML's client ID for this install (its global config).
+        external_user_id: The ZenML Pro account ID, when connected to Pro.
+        is_service_account: Whether the user is a service account.
+    """
+    global _zenml_identity
+    try:
+        if not _ensure_initialized():
+            return
+
+        valid_user_id = _as_uuid_str(user_id)
+        if not valid_user_id:
+            return
+
+        identity = _sanitize_properties(
+            {
+                "server_id": server_id,
+                "client_id": client_id,
+                "external_user_id": external_user_id,
+                "is_service_account": is_service_account,
+            }
+        )
+        _zenml_identity = (valid_user_id, identity)
+
+        if DEV_MODE:
+            print(
+                f"[Analytics DEV] identified as ZenML user: {identity}",
+                file=sys.stderr,
+            )
+            return
+
+        traits = {**_get_traits(), "is_service_account": is_service_account}
+        if _should_identify(
+            "zenml_identity_hash", {"user_id": valid_user_id, **traits, **identity}
+        ):
+            _send_events([_build_identify_event(valid_user_id, traits)])
+    except Exception:
+        return
+
+
 # =============================================================================
 # Event tracking
 # =============================================================================
@@ -629,13 +712,15 @@ def track_event(event_name: str, properties: dict[str, Any] | None = None) -> No
         if "test_run" not in props and is_test_run_environment():
             props["test_run"] = True
 
-        props = _sanitize_properties(props)
+        event = _build_track_event(event_name, _sanitize_properties(props))
 
         if DEV_MODE:
-            print(f"[Analytics DEV] {event_name}: {props}", file=sys.stderr)
+            print(
+                f"[Analytics DEV] {event_name}: {event['properties']}", file=sys.stderr
+            )
             return
 
-        _send_events([_build_track_event(event_name, props)])
+        _send_events([event])
     except Exception:
         return
 
@@ -765,9 +850,13 @@ def _on_shutdown(
         }
         if shutdown_signal:
             props["shutdown_signal"] = shutdown_signal
+        shutdown_event = _build_track_event("MCP Server Shutdown", props)
 
         if DEV_MODE:
-            print(f"[Analytics DEV] MCP Server Shutdown: {props}", file=sys.stderr)
+            print(
+                f"[Analytics DEV] MCP Server Shutdown: {shutdown_event['properties']}",
+                file=sys.stderr,
+            )
             return
 
         # Stop background worker and wait for it to finish (bounded) so we
@@ -779,7 +868,6 @@ def _on_shutdown(
             sender_stopped = False
 
         # Drain queued events and send everything synchronously with bounded time
-        shutdown_event = _build_track_event("MCP Server Shutdown", props)
         drained: list[dict[str, Any]] = []
 
         start = time.perf_counter()
