@@ -32,6 +32,7 @@ import textwrap
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
@@ -719,6 +720,124 @@ def test_analytics_metadata_allowlist() -> None:
     assert "super-secret" not in str(sent)
 
 
+def test_analytics_switches_to_zenml_identity() -> None:
+    """Events move from the install ID to the ZenML user once it is known."""
+    install_id = "11111111-1111-4111-8111-111111111111"
+    zenml_user_id = "22222222-2222-4222-8222-222222222222"
+    identity = {
+        "server_id": "33333333-3333-4333-8333-333333333333",
+        "client_id": "44444444-4444-4444-8444-444444444444",
+        "external_user_id": "55555555-5555-4555-8555-555555555555",
+        "is_service_account": False,
+    }
+    sent: list[dict[str, Any]] = []
+
+    def record(events: list[dict[str, Any]]) -> None:
+        sent.extend(events)
+
+    with (
+        tempfile.TemporaryDirectory() as config_dir,
+        patch.object(analytics, "_ensure_initialized", return_value=True),
+        patch.object(analytics, "_send_events", side_effect=record),
+        patch.object(analytics, "_get_config_dir", return_value=Path(config_dir)),
+        patch.object(analytics, "DEV_MODE", False),
+        patch.object(analytics, "_user_id", install_id),
+        patch.object(analytics, "_zenml_identity", None),
+    ):
+        analytics.track_event("MCP Server Started")
+        before = sent.pop()
+        assert before["user_id"] == install_id
+        assert before["properties"]["install_id"] == install_id
+        assert "server_id" not in before["properties"]
+
+        for _ in range(2):
+            analytics.set_zenml_identity(zenml_user_id, **identity)
+        identifies = [event for event in sent if event["type"] == "identify"]
+        assert len(identifies) == 1, "an unchanged identity is identified once"
+        assert identifies[0]["user_id"] == zenml_user_id
+        assert identifies[0]["traits"]["is_service_account"] is False
+        sent.clear()
+
+        analytics.track_event("Tool Called", {"tool_name": "zenml_list_resources"})
+        after = sent.pop()
+        assert after["user_id"] == zenml_user_id
+        assert after["properties"]["install_id"] == install_id
+        for key, value in identity.items():
+            assert after["properties"][key] == value
+
+        with (
+            patch.object(analytics, "ANALYTICS_ENABLED", True),
+            patch.object(analytics, "_session_start_time", time.time()),
+            patch.object(analytics, "_shutdown_once", threading.Event()),
+            patch.object(analytics, "_stop_sender_thread", return_value=True),
+            patch.object(analytics, "_send_events_sync", side_effect=record),
+            patch.object(analytics, "_close_http_client"),
+        ):
+            analytics._on_shutdown()
+        shutdown = sent.pop()
+        assert shutdown["event"] == "MCP Server Shutdown"
+        assert shutdown["user_id"] == zenml_user_id
+        assert shutdown["properties"]["server_id"] == identity["server_id"]
+        assert shutdown["properties"]["install_id"] == install_id
+
+
+def test_zenml_identity_follows_zenml_opt_in() -> None:
+    """The ZenML identity is only used when ZenML's own analytics are on."""
+    user = SimpleNamespace(
+        id="66666666-6666-4666-8666-666666666666",
+        external_user_id=None,
+        is_service_account=True,
+    )
+
+    def fake_client(*, server_analytics: bool, is_local: bool) -> Any:
+        server_info = SimpleNamespace(
+            id="77777777-7777-4777-8777-777777777777",
+            analytics_enabled=server_analytics,
+            is_local=lambda: is_local,
+        )
+        store = SimpleNamespace(get_store_info=lambda: server_info)
+        return SimpleNamespace(zen_store=store, active_user=user)
+
+    def config(opt_in: bool) -> Any:
+        return SimpleNamespace(
+            analytics_opt_in=opt_in, user_id="88888888-8888-4888-8888-888888888888"
+        )
+
+    # (ZenML analytics opt-in, server analytics, local server, identity used)
+    cases = [
+        (True, True, False, True),
+        (True, False, False, False),
+        (True, False, True, True),
+        (False, True, False, False),
+    ]
+    with (
+        patch.object(server.analytics, "is_analytics_enabled", return_value=True),
+        patch("zenml.config.global_config.GlobalConfiguration") as config_cls,
+        patch.object(server.analytics, "set_zenml_identity") as set_identity,
+    ):
+        for opt_in, server_analytics, is_local, expected in cases:
+            config_cls.return_value = config(opt_in)
+            set_identity.reset_mock()
+            server._report_zenml_identity(
+                fake_client(server_analytics=server_analytics, is_local=is_local)
+            )
+            assert set_identity.called is expected, (opt_in, server_analytics, is_local)
+            if expected:
+                set_identity.assert_called_once_with(
+                    user.id,
+                    server_id="77777777-7777-4777-8777-777777777777",
+                    client_id="88888888-8888-4888-8888-888888888888",
+                    external_user_id=None,
+                    is_service_account=True,
+                )
+
+        # A client whose server info can't be read must not break the caller.
+        config_cls.return_value = config(True)
+        set_identity.reset_mock()
+        server._report_zenml_identity(SimpleNamespace(zen_store=SimpleNamespace()))
+        assert not set_identity.called
+
+
 def test_dev_analytics_shutdown_returns_cleanly() -> None:
     """The dev-mode early return must not reference uninitialized cleanup state."""
     with (
@@ -742,17 +861,19 @@ async def main() -> int:
     for test in tests:
         await test()
         print(f"PASS: {test.__name__}")
-    test_singleton_initialization_and_zero_retry_session()
-    print("PASS: test_singleton_initialization_and_zero_retry_session")
-    test_client_initialization_retries_once_on_transient_error()
-    print("PASS: test_client_initialization_retries_once_on_transient_error")
-    test_cli_port_validation_and_startup_failure_exit_nonzero()
-    print("PASS: test_cli_port_validation_and_startup_failure_exit_nonzero")
-    test_analytics_metadata_allowlist()
-    print("PASS: test_analytics_metadata_allowlist")
-    test_dev_analytics_shutdown_returns_cleanly()
-    print("PASS: test_dev_analytics_shutdown_returns_cleanly")
-    print(f"All {len(tests) + 4} MCP runtime tests passed.")
+    sync_tests = [
+        test_singleton_initialization_and_zero_retry_session,
+        test_client_initialization_retries_once_on_transient_error,
+        test_cli_port_validation_and_startup_failure_exit_nonzero,
+        test_analytics_metadata_allowlist,
+        test_analytics_switches_to_zenml_identity,
+        test_zenml_identity_follows_zenml_opt_in,
+        test_dev_analytics_shutdown_returns_cleanly,
+    ]
+    for sync_test in sync_tests:
+        sync_test()
+        print(f"PASS: {sync_test.__name__}")
+    print(f"All {len(tests) + len(sync_tests)} MCP runtime tests passed.")
     return 0
 
 

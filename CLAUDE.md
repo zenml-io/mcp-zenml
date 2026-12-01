@@ -102,11 +102,12 @@ The project is a Model Context Protocol (MCP) server that gives AI assistants ac
 **Resource dispatch**: `server/zenml_resource_dispatch.py` - takes a validated generic call and turns it into ZenML SDK calls. It applies project scoping (an explicit `project_id`, else the active project), strips credential-like and config/settings fields from responses (`_SENSITIVE_KEY_PARTS`, `_OPAQUE_SENSITIVE_FIELDS`), restricts `source` import paths in mutations to `ZENML_MCP_ALLOWED_IMPORT_PREFIXES` (default `zenml.`), and reports each mutation as `completed`, `accepted` or `unknown`. It never retries a mutation: if a request timed out, the result is `unknown` plus instructions for checking what happened, so the model does not blindly create a second copy.
 
 **Analytics Module**: `server/zenml_mcp_analytics.py`
-- Anonymous usage tracking via the ZenML Analytics Server (opt-out available)
+- Usage tracking via the ZenML Analytics Server (opt-out available)
 - Sends events to `https://analytics.zenml.io/batch` with `Source-Context: mcp-zenml`
 - Tracks tool usage, session duration, error rates, and MCP client info
 - **Property allowlist**: `_sanitize_properties` silently drops any event property not in `ALLOWED_ANALYTICS_PROPERTIES` and truncates strings to 128 characters. If you add a new property, add it to the allowlist or it will never be sent.
-- Stable user IDs: `ZENML_MCP_ANALYTICS_ID` if set, else an ID file in the user config dir; if that file cannot be written *and* the server runs in Docker, a UUID5 derived from `ZENML_STORE_URL`
+- Install ID: `ZENML_MCP_ANALYTICS_ID` if set, else an ID file in the user config dir; if that file cannot be written *and* the server runs in Docker, a UUID5 derived from `ZENML_STORE_URL`. Every event carries it as `install_id`
+- User ID: the install ID until the ZenML client connects, then the ZenML user's ID (as in ZenML's own analytics) plus `server_id`, `client_id`, `external_user_id` (ZenML Pro account ID) and `is_service_account` (`_report_zenml_identity()` in `zenml_server.py`). Only when ZenML's analytics opt-in is on and the server has analytics enabled (or is local); otherwise events stay on the install ID
 - Synchronous shutdown flush (atexit + SIGTERM/SIGINT) for reliable delivery
 - Session-wide properties via `set_session_properties()` / `set_client_info_once()`
 - Failure-safe: analytics errors never affect server functionality
