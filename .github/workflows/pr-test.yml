@@ -129,6 +129,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.13.5"
+          require-checksums: true
           enable-cache: false
       - name: Test TLS gate failure classification
         run: python scripts/test_runner_tls.py
@@ -161,6 +162,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.13.5"
+          require-checksums: true
           enable-cache: false
 
       - name: Verify runner TLS before installing dependencies
@@ -197,6 +199,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.13.5"
+          require-checksums: true
           enable-cache: true
 
       - name: Verify runner TLS before installing dependencies
@@ -274,6 +277,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.13.5"
+          require-checksums: true
           enable-cache: true
 
       - name: Verify runner TLS before installing dependencies
@@ -307,6 +311,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.13.5"
+          require-checksums: true
           enable-cache: true
 
       - name: Verify runner TLS before installing dependencies
