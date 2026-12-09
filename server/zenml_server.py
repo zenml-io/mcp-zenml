@@ -3934,6 +3934,142 @@ class HTTPTransportConfig:
     port: int = 8000
     disable_dns_rebinding_protection: bool = False
     forwarded_allow_ips: str = "127.0.0.1"
+    allowed_hosts: tuple[str, ...] = ()
+    allowed_origins: tuple[str, ...] = ()
+
+
+def _parse_csv_entries(raw: str) -> tuple[str, ...]:
+    """Split a comma-separated CLI or env-var list into trimmed unique entries."""
+    entries: list[str] = []
+    for item in raw.split(","):
+        cleaned = item.strip()
+        if cleaned and cleaned not in entries:
+            entries.append(cleaned)
+    return tuple(entries)
+
+
+def _parse_host_ip(
+    unbracketed_host: str,
+) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address | None, bool]:
+    """Parse an IP host and report whether it is an unspecified wildcard address."""
+    parsed_host: ipaddress.IPv4Address | ipaddress.IPv6Address | None
+    try:
+        parsed_host = ipaddress.ip_address(unbracketed_host)
+        is_unspecified = parsed_host.is_unspecified
+    except ValueError:
+        parsed_host = None
+        is_unspecified = False
+    try:
+        is_unspecified = is_unspecified or socket.inet_aton(unbracketed_host) == bytes(
+            4
+        )
+    except OSError:
+        pass
+    return parsed_host, is_unspecified
+
+
+def _format_host(
+    hostname: str,
+    parsed_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None,
+) -> str:
+    """Return a canonical Host/Origin hostname (compressing and bracketing IPv6)."""
+    if isinstance(parsed_ip, ipaddress.IPv6Address):
+        return f"[{parsed_ip.compressed}]"
+    if isinstance(parsed_ip, ipaddress.IPv4Address):
+        return parsed_ip.compressed
+    return f"[{hostname}]" if ":" in hostname else hostname
+
+
+def _parse_allowlist_authority(
+    url_to_parse: str, *, flag: str, raw: str, expected: str
+) -> tuple[str, str, int | None, bool]:
+    """Validate and normalize the scheme, host, and port of an allowlist URL."""
+    try:
+        parsed = urlparse(url_to_parse)
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError(f"Invalid {flag} entry {raw!r}: {error}.") from error
+    if (
+        parsed.scheme not in {"http", "https"}
+        or parsed.hostname is None
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+        or (port is not None and not 1 <= port <= 65535)
+    ):
+        raise ValueError(
+            f"Invalid {flag} entry {raw!r}: expected {expected} "
+            "without userinfo, paths, or query strings."
+        )
+    parsed_ip, is_unspecified = _parse_host_ip(parsed.hostname)
+    if is_unspecified:
+        raise ValueError(
+            f"Invalid {flag} entry {raw!r}: wildcard address is not allowed."
+        )
+    canonical_host = _format_host(parsed.hostname, parsed_ip)
+    is_loopback = parsed.hostname == "localhost" or (
+        parsed_ip is not None and parsed_ip.is_loopback
+    )
+    return parsed.scheme, canonical_host, port, is_loopback
+
+
+def _normalize_allowed_host(raw: str) -> tuple[str, str, bool]:
+    """Validate an explicit Host allowlist entry (exact host or host:port, no wildcards)."""
+    value = raw.strip()
+    if (
+        not value
+        or "://" in value
+        or "*" in value
+        or any(ch.isspace() for ch in value)
+        or value.endswith(":")
+    ):
+        raise ValueError(
+            f"Invalid --allowed-hosts entry {raw!r}: expected 'host' or 'host:port' "
+            "without schemes, paths, or wildcards."
+        )
+    _, canonical_host, port, is_loopback = _parse_allowlist_authority(
+        f"http://{value}",
+        flag="--allowed-hosts",
+        raw=raw,
+        expected="'host' or 'host:port'",
+    )
+    normalized = f"{canonical_host}:{port}" if port is not None else canonical_host
+    return normalized, canonical_host, is_loopback
+
+
+def _normalize_allowed_origin(raw: str) -> str:
+    """Validate an explicit Origin allowlist entry (http(s)://host[:port|:*])."""
+    value = raw.strip()
+    if not value or any(ch.isspace() for ch in value):
+        raise ValueError(
+            f"Invalid --allowed-origins entry {raw!r}: expected 'http(s)://host[:port]'."
+        )
+    wildcard_port = value.endswith(":*")
+    to_parse = value[:-2] if wildcard_port else value
+    if "*" in to_parse or to_parse.endswith(":"):
+        raise ValueError(
+            f"Invalid --allowed-origins entry {raw!r}: wildcards are only allowed "
+            "in the port position as ':*'."
+        )
+    scheme, canonical_host, port, _ = _parse_allowlist_authority(
+        to_parse,
+        flag="--allowed-origins",
+        raw=raw,
+        expected="'http(s)://host[:port]'",
+    )
+    if wildcard_port:
+        if port is not None:
+            raise ValueError(
+                f"Invalid --allowed-origins entry {raw!r}: expected "
+                "'http(s)://host[:port]' without userinfo, paths, or query strings."
+            )
+        return f"{scheme}://{canonical_host}:*"
+    if port is not None:
+        return f"{scheme}://{canonical_host}:{port}"
+    return f"{scheme}://{canonical_host}"
 
 
 def _origin_matches_strict_allowlist(origin: str, allowed_origins: list[str]) -> bool:
@@ -3994,65 +4130,89 @@ def create_transport_security_settings(config: HTTPTransportConfig) -> Any:
     from mcp.server.transport_security import TransportSecuritySettings
 
     if config.disable_dns_rebinding_protection:
-        return TransportSecuritySettings(enable_dns_rebinding_protection=False)
-    host = config.host.strip()
-    unbracketed_host = (
-        host[1:-1] if host.startswith("[") and host.endswith("]") else host
-    )
-    parsed_host: ipaddress.IPv4Address | ipaddress.IPv6Address | None
-    try:
-        parsed_host = ipaddress.ip_address(unbracketed_host)
-        is_unspecified = parsed_host.is_unspecified
-    except ValueError:
-        parsed_host = None
-        is_unspecified = False
-    try:
-        is_unspecified = is_unspecified or socket.inet_aton(unbracketed_host) == bytes(
-            4
-        )
-    except OSError:
-        pass
-    if not host or is_unspecified:
-        raise ValueError(
-            f"DNS rebinding protection cannot derive an allowlist from wildcard "
-            f"host {config.host!r}. Bind to a concrete host or explicitly pass "
-            "--disable-dns-rebinding-protection."
-        )
-
-    if unbracketed_host == "localhost" or (
-        parsed_host is not None and parsed_host.is_loopback
-    ):
-        allowed_hosts = [
-            f"127.0.0.1:{config.port}",
-            f"localhost:{config.port}",
-            f"[::1]:{config.port}",
-        ]
-        allowed_origins = [
-            "http://127.0.0.1:*",
-            "http://localhost:*",
-            "http://[::1]:*",
-        ]
-        if parsed_host is not None:
-            configured_loopback = (
-                f"[{parsed_host.compressed}]"
-                if isinstance(parsed_host, ipaddress.IPv6Address)
-                else parsed_host.compressed
+        if config.allowed_hosts or config.allowed_origins:
+            raise ValueError(
+                "Cannot combine --disable-dns-rebinding-protection with "
+                "--allowed-hosts or --allowed-origins."
             )
-            configured_host = f"{configured_loopback}:{config.port}"
-            configured_origin = f"http://{configured_loopback}:*"
-            if configured_host not in allowed_hosts:
-                allowed_hosts.append(configured_host)
-            if configured_origin not in allowed_origins:
-                allowed_origins.append(configured_origin)
-    else:
-        bracketed_host = (
-            f"[{unbracketed_host}]" if ":" in unbracketed_host else unbracketed_host
+        return TransportSecuritySettings(enable_dns_rebinding_protection=False)
+
+    explicit_origins = list(
+        dict.fromkeys(
+            _normalize_allowed_origin(entry) for entry in config.allowed_origins
         )
-        allowed_hosts = [f"{bracketed_host}:{config.port}"]
-        allowed_origins = [
-            f"http://{bracketed_host}:*",
-            f"https://{bracketed_host}:*",
+    )
+
+    if config.allowed_hosts:
+        parsed_hosts = [
+            _normalize_allowed_host(entry) for entry in config.allowed_hosts
         ]
+        allowed_hosts = list(
+            dict.fromkeys(normalized_host for normalized_host, _, _ in parsed_hosts)
+        )
+        if explicit_origins:
+            allowed_origins = explicit_origins
+        else:
+            derived_origins = [
+                origin
+                for normalized_host, canonical_host, is_loopback in parsed_hosts
+                for origin in (
+                    (f"http://{canonical_host}:*",)
+                    if is_loopback
+                    else (f"https://{normalized_host}", f"http://{normalized_host}")
+                )
+            ]
+            allowed_origins = list(dict.fromkeys(derived_origins))
+    else:
+        host = config.host.strip()
+        unbracketed_host = (
+            host[1:-1] if host.startswith("[") and host.endswith("]") else host
+        )
+        parsed_host, is_unspecified = _parse_host_ip(unbracketed_host)
+        if not host or is_unspecified:
+            raise ValueError(
+                f"DNS rebinding protection cannot derive an allowlist from wildcard "
+                f"host {config.host!r}. Bind to a concrete host, pass --allowed-hosts, "
+                "or explicitly pass --disable-dns-rebinding-protection."
+            )
+
+        if unbracketed_host == "localhost" or (
+            parsed_host is not None and parsed_host.is_loopback
+        ):
+            allowed_hosts = [
+                f"127.0.0.1:{config.port}",
+                f"localhost:{config.port}",
+                f"[::1]:{config.port}",
+            ]
+            allowed_origins = (
+                explicit_origins
+                if explicit_origins
+                else [
+                    "http://127.0.0.1:*",
+                    "http://localhost:*",
+                    "http://[::1]:*",
+                ]
+            )
+            if parsed_host is not None:
+                configured_loopback = _format_host(unbracketed_host, parsed_host)
+                configured_host = f"{configured_loopback}:{config.port}"
+                if configured_host not in allowed_hosts:
+                    allowed_hosts.append(configured_host)
+                if not explicit_origins:
+                    configured_origin = f"http://{configured_loopback}:*"
+                    if configured_origin not in allowed_origins:
+                        allowed_origins.append(configured_origin)
+        else:
+            bracketed_host = _format_host(unbracketed_host, parsed_host)
+            allowed_hosts = [f"{bracketed_host}:{config.port}"]
+            allowed_origins = (
+                explicit_origins
+                if explicit_origins
+                else [
+                    f"http://{bracketed_host}:*",
+                    f"https://{bracketed_host}:*",
+                ]
+            )
 
     return TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
@@ -4124,11 +4284,26 @@ if __name__ == "__main__":
         help="Host for HTTP transport (default: 127.0.0.1)",
     )
     parser.add_argument(
+        "--allowed-hosts",
+        default=os.getenv("ZENML_MCP_ALLOWED_HOSTS", ""),
+        help="Comma-separated Host headers allowed by DNS rebinding protection "
+        "(e.g. 'mcp.example.com,127.0.0.1:8001'; env: ZENML_MCP_ALLOWED_HOSTS). "
+        "Lets --host 0.0.0.0 run inside Docker or behind a reverse proxy with "
+        "DNS rebinding protection enabled.",
+    )
+    parser.add_argument(
+        "--allowed-origins",
+        default=os.getenv("ZENML_MCP_ALLOWED_ORIGINS", ""),
+        help="Comma-separated Origin headers allowed by DNS rebinding protection "
+        "(e.g. 'https://mcp.example.com'; env: ZENML_MCP_ALLOWED_ORIGINS). "
+        "Defaults to origins derived from --allowed-hosts or --host.",
+    )
+    parser.add_argument(
         "--disable-dns-rebinding-protection",
         action="store_true",
         default=False,
         help="Disable DNS rebinding protection for HTTP transport. "
-        "Required when running behind reverse proxies (cloudflared, ngrok). "
+        "Prefer --allowed-hosts when binding to 0.0.0.0 or running behind a reverse proxy. "
         "WARNING: Only use this in trusted network environments.",
     )
     parser.add_argument(
@@ -4155,15 +4330,18 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
+    http_transport_config = HTTPTransportConfig(
+        host=args.host,
+        port=args.port,
+        disable_dns_rebinding_protection=args.disable_dns_rebinding_protection,
+        forwarded_allow_ips=args.forwarded_allow_ips,
+        allowed_hosts=_parse_csv_entries(args.allowed_hosts),
+        allowed_origins=_parse_csv_entries(args.allowed_origins),
+    )
+
     if args.transport == "streamable-http":
         try:
-            create_transport_security_settings(
-                HTTPTransportConfig(
-                    host=args.host,
-                    port=args.port,
-                    disable_dns_rebinding_protection=args.disable_dns_rebinding_protection,
-                )
-            )
+            create_transport_security_settings(http_transport_config)
         except ValueError as error:
             parser.error(str(error))
 
@@ -4231,16 +4409,7 @@ if __name__ == "__main__":
             logger.info(
                 f"Starting ZenML MCP server on http://{args.host}:{args.port}/mcp"
             )
-            asyncio.run(
-                run_streamable_http(
-                    HTTPTransportConfig(
-                        host=args.host,
-                        port=args.port,
-                        disable_dns_rebinding_protection=args.disable_dns_rebinding_protection,
-                        forwarded_allow_ips=args.forwarded_allow_ips,
-                    )
-                )
-            )
+            asyncio.run(run_streamable_http(http_transport_config))
         else:
             mcp.run(transport="stdio")
     except Exception as e:
