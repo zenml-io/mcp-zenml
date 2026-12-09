@@ -312,7 +312,8 @@ docker run --rm -d --name mcp-zenml-apps -p 127.0.0.1:8001:8001 \
   -e ZENML_MCP_WRITE_POLICY="read_write" \
   -e ZENML_ACTIVE_PROJECT_ID="your-project-id" \
   mcp-zenml:apps --transport streamable-http --host 0.0.0.0 --port 8001 \
-  --disable-dns-rebinding-protection
+  --allowed-hosts "mcp.example.com" \
+  --allowed-origins "https://mcp.example.com"
 ```
 
 **2. Configure authenticated remote access:**
@@ -353,8 +354,11 @@ JSON-RPC or MCP response means the perimeter is open and must be fixed first.
 **Important notes:**
 - `ZENML_ACTIVE_PROJECT_ID` is required — without it, pipeline run tools will
   fail with "No project is currently set as active"
-- `--disable-dns-rebinding-protection` is only appropriate when the authenticated
-  proxy validates the public host and the container port remains loopback-only
+- Use `--allowed-hosts` (and optionally `--allowed-origins`, or env vars
+  `ZENML_MCP_ALLOWED_HOSTS` / `ZENML_MCP_ALLOWED_ORIGINS`) instead of
+  `--disable-dns-rebinding-protection` so DNS-rebinding protection stays enabled
+  when binding `0.0.0.0` inside Docker. For local-only Docker access without a
+  remote proxy, pass `--allowed-hosts "127.0.0.1:8001,localhost:8001"`.
 - Restrict the ZenML API key to the permissions the MCP client needs; use
   `ZENML_MCP_WRITE_POLICY=read_only` for inspection-only clients
 
