@@ -382,6 +382,184 @@ async def test_http_security_and_lifespan() -> None:
             )
             assert unprotected.status_code not in {403, 421}
 
+    wildcard_allowlisted = server.HTTPTransportConfig(
+        host="0.0.0.0",
+        port=8001,
+        allowed_hosts=("MCP.Example.com", "127.0.0.1:8001", "localhost:8001"),
+    )
+    wildcard_security = server.create_transport_security_settings(wildcard_allowlisted)
+    assert wildcard_security.enable_dns_rebinding_protection is True
+    assert wildcard_security.allowed_hosts == [
+        "mcp.example.com",
+        "127.0.0.1:8001",
+        "localhost:8001",
+    ]
+    assert wildcard_security.allowed_origins == [
+        "https://mcp.example.com",
+        "http://mcp.example.com",
+        "http://127.0.0.1:*",
+        "http://localhost:*",
+    ]
+
+    explicit_origin_config = server.HTTPTransportConfig(
+        host="0.0.0.0",
+        port=8001,
+        allowed_hosts=("mcp.example.com",),
+        allowed_origins=("HTTPS://MCP.Example.com",),
+    )
+    explicit_origin_security = server.create_transport_security_settings(
+        explicit_origin_config
+    )
+    assert explicit_origin_security.enable_dns_rebinding_protection is True
+    assert explicit_origin_security.allowed_hosts == ["mcp.example.com"]
+    assert explicit_origin_security.allowed_origins == ["https://mcp.example.com"]
+
+    concrete_with_origins = server.create_transport_security_settings(
+        server.HTTPTransportConfig(
+            host="127.0.0.1",
+            port=8001,
+            allowed_origins=("https://client.example",),
+        )
+    )
+    assert concrete_with_origins.allowed_hosts == [
+        "127.0.0.1:8001",
+        "localhost:8001",
+        "[::1]:8001",
+    ]
+    assert concrete_with_origins.allowed_origins == ["https://client.example"]
+
+    for contradictory in (
+        server.HTTPTransportConfig(
+            host="0.0.0.0",
+            disable_dns_rebinding_protection=True,
+            allowed_hosts=("mcp.example.com",),
+        ),
+        server.HTTPTransportConfig(
+            host="0.0.0.0",
+            disable_dns_rebinding_protection=True,
+            allowed_origins=("https://mcp.example.com",),
+        ),
+    ):
+        try:
+            server.create_transport_security_settings(contradictory)
+        except ValueError as error:
+            assert "Cannot combine" in str(error)
+        else:
+            raise AssertionError(f"contradictory config accepted: {contradictory!r}")
+
+    for bad_host in (
+        "",
+        "*",
+        "mcp.example.com:*",
+        "*.example.com",
+        "https://mcp.example.com",
+        "mcp.example.com/path",
+        "user@mcp.example.com",
+        "mcp.example.com:",
+        "mcp.example.com:0",
+        "mcp.example.com:70000",
+        "mcp.example.com:abc",
+        "0.0.0.0:8001",
+        "[::]:8001",
+        "0:8001",
+    ):
+        try:
+            server.create_transport_security_settings(
+                server.HTTPTransportConfig(host="0.0.0.0", allowed_hosts=(bad_host,))
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid allowed_hosts entry accepted: {bad_host!r}")
+
+    for bad_origin in (
+        "",
+        "*",
+        "https://*",
+        "https://*.example.com",
+        "mcp.example.com",
+        "ftp://mcp.example.com",
+        "https://user@mcp.example.com",
+        "https://mcp.example.com/path",
+        "https://mcp.example.com?q=1",
+        "https://mcp.example.com#frag",
+        "https://mcp.example.com:",
+        "https://mcp.example.com:8443:*",
+        "https://mcp.example.com:0",
+        "http://0.0.0.0:8001",
+    ):
+        try:
+            server.create_transport_security_settings(
+                server.HTTPTransportConfig(
+                    host="0.0.0.0",
+                    allowed_hosts=("mcp.example.com",),
+                    allowed_origins=(bad_origin,),
+                )
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                f"invalid allowed_origins entry accepted: {bad_origin!r}"
+            )
+
+    proxy_app = server.create_streamable_http_app(explicit_origin_config)
+    proxy_transport = httpx.ASGITransport(app=proxy_app)
+    async with proxy_app.router.lifespan_context(proxy_app):
+        async with httpx.AsyncClient(
+            transport=proxy_transport, base_url="http://test"
+        ) as client:
+            ok_with_origin = await client.post(
+                "/mcp",
+                headers={
+                    "host": "mcp.example.com",
+                    "origin": "https://mcp.example.com",
+                },
+                json={},
+            )
+            assert ok_with_origin.status_code not in {403, 421}
+
+            ok_no_origin = await client.post(
+                "/mcp",
+                headers={"host": "mcp.example.com"},
+                json={},
+            )
+            assert ok_no_origin.status_code not in {403, 421}
+
+            rebound_host = await client.post(
+                "/mcp",
+                headers={
+                    "host": "attacker.example:8001",
+                    "origin": "http://attacker.example:8001",
+                },
+                json={},
+            )
+            assert rebound_host.status_code in {403, 421}
+
+            rebound_host_no_origin = await client.post(
+                "/mcp",
+                headers={"host": "attacker.example:8001"},
+                json={},
+            )
+            assert rebound_host_no_origin.status_code == 421
+
+            wrong_scheme_origin = await client.post(
+                "/mcp",
+                headers={
+                    "host": "mcp.example.com",
+                    "origin": "http://mcp.example.com",
+                },
+                json={},
+            )
+            assert wrong_scheme_origin.status_code == 403
+
+            wrong_port_host = await client.post(
+                "/mcp",
+                headers={"host": "mcp.example.com:8001"},
+                json={},
+            )
+            assert wrong_port_host.status_code == 421
+
 
 def test_cli_port_validation_and_startup_failure_exit_nonzero() -> None:
     """Invalid ports and bind failures are observable process failures."""
@@ -410,6 +588,46 @@ def test_cli_port_validation_and_startup_failure_exit_nonzero() -> None:
         )
         assert result.returncode != 0
         assert "port" in result.stderr.lower()
+        assert "Traceback" not in result.stderr
+
+    for invalid_flags, expected_text in (
+        (
+            ["--host", "0.0.0.0", "--allowed-hosts", "mcp.example.com:*"],
+            "allowed-hosts",
+        ),
+        (
+            [
+                "--host",
+                "0.0.0.0",
+                "--allowed-hosts",
+                "mcp.example.com",
+                "--disable-dns-rebinding-protection",
+            ],
+            "cannot combine",
+        ),
+        (
+            [
+                "--host",
+                "0.0.0.0",
+                "--allowed-hosts",
+                "mcp.example.com",
+                "--allowed-origins",
+                "mcp.example.com",
+            ],
+            "allowed-origins",
+        ),
+    ):
+        result = subprocess.run(
+            [*base_command, *invalid_flags],
+            cwd=REPO_ROOT,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert result.returncode != 0
+        assert expected_text in result.stderr.lower()
         assert "Traceback" not in result.stderr
 
     with socket.socket() as listener:

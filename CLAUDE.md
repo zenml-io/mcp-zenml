@@ -128,6 +128,8 @@ The project is a Model Context Protocol (MCP) server that gives AI assistants ac
 | `ZENML_MCP_ALLOWED_IMPORT_PREFIXES` | comma list, default `zenml.` | Allowed `source` import paths in mutation payloads |
 | `ZENML_MCP_STARTUP_VALIDATION` | `off` (default), `warn`, `strict` | Check required setup at startup |
 | `ZENML_MCP_FORWARDED_ALLOW_IPS` | default `127.0.0.1` | Which proxies' forwarded headers are trusted (HTTP transport) |
+| `ZENML_MCP_ALLOWED_HOSTS` | comma list | Explicit `Host` headers allowed by DNS-rebinding protection (HTTP transport; lets `--host 0.0.0.0` run without disabling protection) |
+| `ZENML_MCP_ALLOWED_ORIGINS` | comma list | Explicit `Origin` headers allowed by DNS-rebinding protection (HTTP transport; defaults to origins derived from `--allowed-hosts` or `--host`) |
 | `LOGLEVEL` | | Clamped to WARNING or higher |
 
 Analytics variables are listed under the analytics module above.
@@ -247,9 +249,9 @@ Then manually add `ZENML_STORE_URL` and `ZENML_STORE_API_KEY` in the UI under **
 - **Prompts tab**: View the `stack_components_analysis` and `recent_runs_analysis` prompts
 - **History**: See all previous tool calls in the session
 
-### Testing MCP Apps with Docker + Cloudflare Tunnel
+### Testing MCP Apps with Docker
 
-MCP Apps (interactive HTML UIs rendered in sandboxed iframes) require Streamable HTTP transport and a publicly reachable URL. Use Docker + Cloudflare tunnel for local testing.
+MCP Apps (interactive HTML UIs rendered in sandboxed iframes) require Streamable HTTP transport. Keep the published container port bound to loopback (`127.0.0.1`) and pass `--allowed-hosts` so DNS-rebinding protection stays enabled.
 
 > **Note (last checked January 2026, re-verify):** At that time, Claude Desktop and Claude.ai do **not** render MCP Apps (the tool calls work, but the interactive iframe UI does not appear). MCP Apps currently work with third-party clients that support the MCP Apps specification. This testing workflow is primarily useful for development validation.
 
@@ -258,33 +260,28 @@ MCP Apps (interactive HTML UIs rendered in sandboxed iframes) require Streamable
 docker build --no-cache -t mcp-zenml:test .
 ```
 
-**2. Run the container:**
+**2. Run the container (local loopback testing):**
 ```bash
-docker run --rm -d --name mcp-zenml-test -p 8001:8001 \
+docker run --rm -d --name mcp-zenml-test -p 127.0.0.1:8001:8001 \
   -e ZENML_STORE_URL=https://your-server.zenml.io \
   -e ZENML_STORE_API_KEY=ZENKEY_... \
   -e ZENML_ACTIVE_PROJECT_ID=your-project-id \
-  mcp-zenml:test --transport streamable-http --host 0.0.0.0 --port 8001 --disable-dns-rebinding-protection
+  mcp-zenml:test --transport streamable-http --host 0.0.0.0 --port 8001 \
+  --allowed-hosts "127.0.0.1:8001,localhost:8001"
 ```
 
-**3. Start a Cloudflare tunnel:**
-```bash
-npx cloudflared tunnel --url http://localhost:8001
-```
-This prints a public URL like `https://random-words.trycloudflare.com`.
-
-**4. Connect from an MCP client:**
-- Add the tunnel URL with `/mcp` path as a Streamable HTTP MCP server: `https://random-words.trycloudflare.com/mcp`
+**3. Connect from a local or authenticated remote MCP client:**
+- For local clients, connect directly to `http://127.0.0.1:8001/mcp`
+- For cloud clients that need a public HTTPS URL, do **not** use an unauthenticated quick tunnel (such as `cloudflared tunnel --url`). Put an authenticated proxy (e.g., a named Cloudflare Tunnel behind Cloudflare Access or Tailscale Funnel with access controls) in front of `http://127.0.0.1:8001`, and pass `--allowed-hosts "mcp.example.com" --allowed-origins "https://mcp.example.com"` (see `README.md` under "Running MCP Apps with Docker")
 - Ask the assistant to use the app (e.g., "open the run activity chart")
 - If the app UI does not render (blank/no iframe), this is typically a client capability limitation rather than a server issue
 
 **Gotchas:**
 - **`ZENML_ACTIVE_PROJECT_ID` is required** — without an active project, any project-scoped call that does not pass `project_id` (including the ones the MCP Apps make) fails with "No project is currently set as active"
 - **Port 8000 may be in use** — the MCP Inspector or other services often occupy 8000; use 8001+ for Docker
-- **Tunnel URL changes on restart** — each `npx cloudflared tunnel` invocation gets a new random URL; update your MCP client configuration accordingly
 - **Container logs are essential** — run `docker logs mcp-zenml-test` to see server errors (they won't appear in the browser/iframe)
 - The Dockerfile copies the whole `server/ui/` directory, so new MCP App HTML files are included in the build
-- Binding to `0.0.0.0` requires `--disable-dns-rebinding-protection`; without it the server refuses a wildcard host because it cannot build a Host/Origin allowlist
+- Binding to `0.0.0.0` requires `--allowed-hosts` (preferred) or `--disable-dns-rebinding-protection`; without one, the server refuses a wildcard host because it cannot build a Host/Origin allowlist
 
 ### Project Structure
 
@@ -326,7 +323,7 @@ The project applies multiple layers of supply chain protection:
 - **PEP 723 drift check**: `scripts/check_pep723_requirements.py` finds every PEP 723 file under `server/` and `scripts/` and fails CI if one disagrees with `pyproject.toml`. A file that depends on `zenml` must list exactly the `pyproject.toml` dependencies, in the same order; any other file must pin shared packages the same way; any file that depends on `mcp` or `zenml` must carry the `[tool.uv] exclude-newer-package` table from `pyproject.toml`. `--fix` rewrites the headers to match. New scripts are picked up automatically.
 - **Pinned MCPB build**: `scripts/build_mcpb.sh` uses exact uv and MCPB tool (`@anthropic-ai/mcpb@2.1.2`) versions, copies `mcpb-uv.lock`, takes the dependency list and dated `exclude-newer-package` entries from `pyproject.toml`, updates only the local package version offline, and packages source instead of host-native vendored dependencies. Set `MCPB_REFRESH_LOCK=1` only for an intentional lock refresh: it re-resolves online but keeps every locked version that still fits, so only what a `pyproject.toml` change forces moves. `MCPB_REFRESH_LOCK=upgrade` moves every package to its newest version.
 - **Docker image digests**: Base images in the `Dockerfile` are pinned to `@sha256:` digests (not just tags) to prevent tag mutation attacks
-- **GitHub Actions SHA pinning**: All third-party actions pinned to full commit SHAs with version comments; `persist-credentials: false` on all checkout steps. Every `astral-sh/setup-uv` step pins an explicit `uv` version (see Testing Infrastructure).
+- **GitHub Actions SHA pinning**: All third-party actions pinned to full commit SHAs with version comments; `persist-credentials: false` on all checkout steps. Every `astral-sh/setup-uv` step pins an explicit `uv` version and enables `require-checksums: true` (see Testing Infrastructure).
 - **Dependabot cooldown**: 7-day cooldown on grouped GitHub Actions updates and on `ty` bumps in `requirements-dev.txt` (`.github/dependabot.yml`). Dependabot is restricted to `ty`, so it does not touch the runtime dependencies in `pyproject.toml` or the hashed `requirements.txt`.
 - **MCP Registry publisher pinned**: `release-docker.yml` downloads the `mcp-publisher` release binary at a fixed version (`MCP_PUBLISHER_VERSION`, currently 1.8.1) and checks its SHA256 (`MCP_PUBLISHER_LINUX_AMD64_SHA256`) before running it. Bump both together. It logs in with GitHub OIDC (`mcp-publisher login github-oidc`), so no registry token is stored.
 - **zizmor audit**: Security linting of workflow files runs in the dedicated `.github/workflows/zizmor.yml` workflow with minimal permissions, path filters, weekly scheduled runs, and manual dispatch.
