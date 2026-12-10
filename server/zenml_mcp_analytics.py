@@ -65,18 +65,14 @@ ANALYTICS_QUEUE_MAXSIZE = 100
 ALLOWED_ANALYTICS_PROPERTIES = frozenset(
     {
         "action",
-        "client_id",
         "duration_ms",
         "error_type",
-        "external_user_id",
         "has_snapshot_id",
         "has_stack_override",
         "has_template_id",
         "http_status_code",
-        "install_id",
         "is_ci",
         "is_docker",
-        "is_service_account",
         "issues_count",
         "mcp_client_name",
         "mcp_client_version",
@@ -86,7 +82,6 @@ ALLOWED_ANALYTICS_PROPERTIES = frozenset(
         "profile",
         "python_version",
         "resource_type",
-        "server_id",
         "server_version",
         "session_id",
         "shutdown_reason",
@@ -628,10 +623,14 @@ def set_zenml_identity(
     """Key later events by the ZenML user this server is connected as.
 
     This mirrors ZenML's own analytics: the user ID is the user's ID on that
-    ZenML server, and `server_id`, `client_id` and (on ZenML Pro)
-    `external_user_id` ride along as properties, so MCP usage lines up with the
-    rest of that user's ZenML activity. Events sent before the connection keep
-    the install ID; `install_id` on every event links the two.
+    ZenML server, and `server_id`, `client_id`, `executed_by_service_account`
+    and (on ZenML Pro) `external_user_id` ride along as properties under the
+    names ZenML's events use, so MCP usage lines up with the rest of that
+    user's ZenML activity. Events sent before the connection keep the install
+    ID; `install_id` on every event links the two.
+
+    These properties are added to events after the allowlist is applied, so
+    no other caller can attach them without passing ZenML's opt-in check.
 
     Args:
         user_id: The ZenML user's ID on the connected server.
@@ -649,14 +648,17 @@ def set_zenml_identity(
         if not valid_user_id:
             return
 
-        identity = _sanitize_properties(
-            {
-                "server_id": server_id,
-                "client_id": client_id,
-                "external_user_id": external_user_id,
-                "is_service_account": is_service_account,
-            }
-        )
+        identity: dict[str, Any] = {}
+        for key, value in (
+            ("server_id", server_id),
+            ("client_id", client_id),
+            ("external_user_id", external_user_id),
+        ):
+            valid_value = _as_uuid_str(value) if value else None
+            if valid_value:
+                identity[key] = valid_value
+        if is_service_account is not None:
+            identity["executed_by_service_account"] = is_service_account
         _zenml_identity = (valid_user_id, identity)
 
         if DEV_MODE:
@@ -666,9 +668,13 @@ def set_zenml_identity(
             )
             return
 
-        traits = {**_get_traits(), "is_service_account": is_service_account}
+        # Only user-level traits: install details (OS, versions, Docker)
+        # differ per machine and stay on the install ID's profile.
+        if is_service_account is None:
+            return
+        traits = {"is_service_account": is_service_account}
         if _should_identify(
-            "zenml_identity_hash", {"user_id": valid_user_id, **traits, **identity}
+            "zenml_identity_hash", {"user_id": valid_user_id, **traits}
         ):
             _send_events([_build_identify_event(valid_user_id, traits)])
     except Exception:

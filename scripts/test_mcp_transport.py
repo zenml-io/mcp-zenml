@@ -102,7 +102,11 @@ async def test_context_schema_and_request_attribution() -> None:
 
 
 def test_singleton_initialization_and_zero_retry_session() -> None:
-    """Concurrent first access initializes once and disables REST retries."""
+    """Concurrent first access initializes once and disables REST retries.
+
+    Analytics are on and opted in, so initialization also reads the ZenML
+    identity; that read fails here and must not break initialization.
+    """
 
     class FakeStore:
         def __init__(self) -> None:
@@ -111,6 +115,11 @@ def test_singleton_initialization_and_zero_retry_session() -> None:
             self.adapter_ids = {
                 scheme: id(adapter) for scheme, adapter in self.session.adapters.items()
             }
+            self.store_info_calls = 0
+
+        def get_store_info(self) -> Any:
+            self.store_info_calls += 1
+            raise RuntimeError("store info unavailable")
 
     class FakeClient:
         init_count = 0
@@ -138,6 +147,15 @@ def test_singleton_initialization_and_zero_retry_session() -> None:
                 "_configure_zero_retry_rest_session",
                 side_effect=configure_before_publish,
             ),
+            patch.object(server.analytics, "is_analytics_enabled", return_value=True),
+            patch(
+                "zenml.config.global_config.GlobalConfiguration",
+                return_value=SimpleNamespace(
+                    analytics_opt_in=True,
+                    user_id="88888888-8888-4888-8888-888888888888",
+                ),
+            ),
+            patch.object(server.analytics, "set_zenml_identity") as set_identity,
         ):
             results: list[Any] = []
             failures: list[BaseException] = []
@@ -158,6 +176,8 @@ def test_singleton_initialization_and_zero_retry_session() -> None:
         assert failures == []
         assert len(results) == len(threads) == 4
         assert len({id(item) for item in results}) == 1
+        assert results[0].zen_store.store_info_calls == 1
+        assert not set_identity.called
         rest_session = results[0].zen_store.session
         for scheme in ("http://", "https://"):
             assert (
@@ -168,6 +188,65 @@ def test_singleton_initialization_and_zero_retry_session() -> None:
             assert retries.total == 0
             assert retries.connect == 0
             assert retries.read == 0
+    finally:
+        server.zenml_client = original_client
+        server._client_init_failure_reported = original_failure
+
+
+def test_client_initialization_reports_zenml_identity() -> None:
+    """Initialization reports the ZenML identity only when ZenML is opted in."""
+    accessed: list[str] = []
+    server_id = "77777777-7777-4777-8777-777777777777"
+    user_id = "66666666-6666-4666-8666-666666666666"
+
+    class FakeStore:
+        def get_store_info(self) -> Any:
+            accessed.append("get_store_info")
+            return SimpleNamespace(
+                id=server_id, analytics_enabled=True, is_local=lambda: False
+            )
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.zen_store = FakeStore()
+
+        @property
+        def active_user(self) -> Any:
+            accessed.append("active_user")
+            return SimpleNamespace(
+                id=user_id, external_user_id=None, is_service_account=False
+            )
+
+    original_client = server.zenml_client
+    original_failure = server._client_init_failure_reported
+    try:
+        with (
+            patch("zenml.client.Client", FakeClient),
+            patch.object(server, "_configure_zero_retry_rest_session"),
+            patch.object(server.analytics, "is_analytics_enabled", return_value=True),
+            patch("zenml.config.global_config.GlobalConfiguration") as config_cls,
+            patch.object(server.analytics, "set_zenml_identity") as set_identity,
+        ):
+            for opted_in in (True, False):
+                server.zenml_client = None
+                server._client_init_failure_reported = False
+                accessed.clear()
+                set_identity.reset_mock()
+                config_cls.return_value = SimpleNamespace(
+                    analytics_opt_in=opted_in,
+                    user_id="88888888-8888-4888-8888-888888888888",
+                )
+
+                assert isinstance(server.get_zenml_client(), FakeClient)
+
+                if opted_in:
+                    assert accessed == ["get_store_info", "active_user"]
+                    set_identity.assert_called_once()
+                    assert set_identity.call_args.args == (user_id,)
+                    assert set_identity.call_args.kwargs["server_id"] == server_id
+                else:
+                    assert accessed == [], "opted out: no store or user lookups"
+                    assert not set_identity.called
     finally:
         server.zenml_client = original_client
         server._client_init_failure_reported = original_failure
@@ -915,6 +994,8 @@ def test_analytics_metadata_allowlist() -> None:
             "_session_properties",
             {"mcp_client_name": "session-client", "transport": "stdio"},
         ),
+        patch.object(analytics, "_user_id", "11111111-1111-4111-8111-111111111111"),
+        patch.object(analytics, "_zenml_identity", None),
     ):
         analytics.track_event(
             "Tool Called",
@@ -924,6 +1005,13 @@ def test_analytics_metadata_allowlist() -> None:
                 "credential": "super-secret",
                 "payload": {"token": "super-secret"},
                 "action": {"name": "unsafe-structured-value"},
+                # Only set_zenml_identity() may attach these, after the
+                # ZenML opt-in check.
+                "server_id": "33333333-3333-4333-8333-333333333333",
+                "client_id": "44444444-4444-4444-8444-444444444444",
+                "external_user_id": "55555555-5555-4555-8555-555555555555",
+                "executed_by_service_account": True,
+                "install_id": "spoofed",
             },
         )
 
@@ -936,6 +1024,14 @@ def test_analytics_metadata_allowlist() -> None:
     assert "payload" not in properties
     assert "action" not in properties
     assert "super-secret" not in str(sent)
+    for key in (
+        "server_id",
+        "client_id",
+        "external_user_id",
+        "executed_by_service_account",
+    ):
+        assert key not in properties, key
+    assert properties["install_id"] == "11111111-1111-4111-8111-111111111111"
 
 
 def test_analytics_switches_to_zenml_identity() -> None:
@@ -946,8 +1042,8 @@ def test_analytics_switches_to_zenml_identity() -> None:
         "server_id": "33333333-3333-4333-8333-333333333333",
         "client_id": "44444444-4444-4444-8444-444444444444",
         "external_user_id": "55555555-5555-4555-8555-555555555555",
-        "is_service_account": False,
     }
+    expected_properties = {**identity, "executed_by_service_account": False}
     sent: list[dict[str, Any]] = []
 
     def record(events: list[dict[str, Any]]) -> None:
@@ -969,19 +1065,46 @@ def test_analytics_switches_to_zenml_identity() -> None:
         assert "server_id" not in before["properties"]
 
         for _ in range(2):
-            analytics.set_zenml_identity(zenml_user_id, **identity)
+            analytics.set_zenml_identity(
+                zenml_user_id, **identity, is_service_account=False
+            )
         identifies = [event for event in sent if event["type"] == "identify"]
         assert len(identifies) == 1, "an unchanged identity is identified once"
         assert identifies[0]["user_id"] == zenml_user_id
-        assert identifies[0]["traits"]["is_service_account"] is False
+        # Per-install traits (OS, versions) stay on the install ID's profile.
+        assert identifies[0]["traits"] == {"is_service_account": False}
+        sent.clear()
+
+        other_user_id = "99999999-9999-4999-8999-999999999999"
+        analytics.set_zenml_identity(
+            other_user_id, **identity, is_service_account=False
+        )
+        assert [(event["type"], event["user_id"]) for event in sent] == [
+            ("identify", other_user_id)
+        ], "a changed identity is identified again"
+        sent.clear()
+
+        analytics.set_zenml_identity(
+            zenml_user_id,
+            server_id="not-a-uuid",
+            client_id=identity["client_id"],
+            external_user_id=identity["external_user_id"],
+            is_service_account=False,
+        )
+        assert analytics._zenml_identity is not None
+        assert "server_id" not in analytics._zenml_identity[1]
+        analytics.set_zenml_identity(
+            zenml_user_id, **identity, is_service_account=False
+        )
         sent.clear()
 
         analytics.track_event("Tool Called", {"tool_name": "zenml_list_resources"})
         after = sent.pop()
         assert after["user_id"] == zenml_user_id
         assert after["properties"]["install_id"] == install_id
-        for key, value in identity.items():
+        for key, value in expected_properties.items():
             assert after["properties"][key] == value
+        assert "is_service_account" not in after["properties"]
 
         with (
             patch.object(analytics, "ANALYTICS_ENABLED", True),
@@ -1081,6 +1204,7 @@ async def main() -> int:
         print(f"PASS: {test.__name__}")
     sync_tests = [
         test_singleton_initialization_and_zero_retry_session,
+        test_client_initialization_reports_zenml_identity,
         test_client_initialization_retries_once_on_transient_error,
         test_cli_port_validation_and_startup_failure_exit_nonzero,
         test_analytics_metadata_allowlist,
