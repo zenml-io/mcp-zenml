@@ -415,7 +415,7 @@ See [CLAUDE.md](CLAUDE.md#debugging-with-mcp-inspector) for more detailed debugg
 
 ## Privacy & Analytics
 
-The ZenML MCP Server collects anonymous usage analytics to help us improve the product.
+The ZenML MCP Server collects usage analytics to help us improve the product.
 
 **We track:**
 - Which tools are used and how often
@@ -423,11 +423,13 @@ The ZenML MCP Server collects anonymous usage analytics to help us improve the p
 - Basic environment info (OS, Python version, and whether running in Docker/CI)
 - Session duration and tool usage patterns
 
+**Which ID events carry:** Until the server connects to ZenML, events carry a random install ID. Once it connects, and if ZenML's own analytics are enabled (`ZENML_ANALYTICS_OPT_IN` is not `false`, and analytics are on for your ZenML server unless it is a local one), events carry the same IDs ZenML's own analytics already use: your user ID on that ZenML server, the server ID, ZenML's client ID and, on ZenML Pro, your ZenML Pro account ID. They also say whether that user is a service account. This links MCP events to your ZenML account, and ZenML's own analytics may associate that account with your email address. It lets us see MCP usage next to the rest of your ZenML usage.
+
 **We do NOT collect:**
 - Your ZenML server URL or API key
 - Pipeline names, model names, or any business data
 - Error messages or stack traces
-- Any personally identifiable information
+- Your name or email address (MCP events never include them, but they can be linked to your ZenML account as described above)
 
 **To disable analytics:**
 
@@ -439,13 +441,21 @@ export ZENML_MCP_ANALYTICS_ENABLED=false
 export ZENML_MCP_DISABLE_ANALYTICS=true
 ```
 
+To keep events on the random install ID instead, turn off ZenML's own analytics, which also stops ZenML's own usage tracking:
+
+```bash
+zenml analytics opt-out
+```
+
+This changes the ZenML settings on your machine, so it also covers the Claude Desktop bundle (`.mcpb`), where you can't set extra environment variables. Setting `ZENML_ANALYTICS_OPT_IN=false` in the server's environment does the same; use that for Docker, since the container doesn't see your machine's ZenML settings.
+
 **For debugging/testing (logs events to stderr instead of sending):**
 
 ```bash
 export ZENML_MCP_ANALYTICS_DEV=true
 ```
 
-**For Docker users:** You can set `ZENML_MCP_ANALYTICS_ID` (must be a valid UUID) to maintain a consistent anonymous ID across container restarts. If you don't set it and the container filesystem can't persist the analytics ID file, the server falls back to a deterministic anonymous UUID derived from a hash of `ZENML_STORE_URL` (the URL itself is never sent as an event property).
+**For Docker users:** You can set `ZENML_MCP_ANALYTICS_ID` (must be a valid UUID) to maintain a consistent install ID across container restarts. If you don't set it and the container filesystem can't persist the analytics ID file, the server falls back to a deterministic anonymous UUID derived from a hash of `ZENML_STORE_URL` (the URL itself is never sent as an event property).
 
 **Additional analytics options:**
 - `ZENML_MCP_ANALYTICS_SHUTDOWN_TIMEOUT_S` — max time (seconds) to flush analytics synchronously during shutdown (default: 1.0)

@@ -956,6 +956,42 @@ def _start_client_with_one_retry(client_cls: Callable[[], Any]) -> Any:
         return client_cls()
 
 
+def _report_zenml_identity(client: Any) -> None:
+    """Key analytics by the ZenML user the client is connected as.
+
+    The IDs are the ones `zenml.analytics.context.AnalyticsContext` reports
+    for client-side events. The gate is stricter than ZenML's client side,
+    which only checks the install's opt-in: an admin who turned analytics off
+    on the server also keeps MCP events on the anonymous install ID (local
+    servers follow the install's setting). Best-effort: a failure here must
+    never block tools.
+    """
+    if not analytics.is_analytics_enabled():
+        return
+    try:
+        from zenml.config.global_config import GlobalConfiguration
+
+        config = GlobalConfiguration()
+        if not config.analytics_opt_in:
+            return
+        server_info = client.zen_store.get_store_info()
+        if not (server_info.analytics_enabled or server_info.is_local()):
+            return
+
+        user = client.active_user
+        analytics.set_zenml_identity(
+            str(user.id),
+            server_id=str(server_info.id),
+            client_id=str(config.user_id),
+            external_user_id=(
+                str(user.external_user_id) if user.external_user_id else None
+            ),
+            is_service_account=user.is_service_account,
+        )
+    except Exception as e:
+        logger.debug("Could not read the ZenML identity: %s", type(e).__name__)
+
+
 def get_zenml_client():
     """Get or initialize the ZenML client lazily."""
     global zenml_client, _client_init_failure_reported
@@ -973,6 +1009,9 @@ def get_zenml_client():
         try:
             initialized_client = _start_client_with_one_retry(Client)
             _configure_zero_retry_rest_session(initialized_client)
+            # Before publishing, so no other thread uses the client during
+            # this REST call. It never raises.
+            _report_zenml_identity(initialized_client)
             zenml_client = initialized_client
             logger.debug("ZenML client initialized successfully")
         except Exception as e:
