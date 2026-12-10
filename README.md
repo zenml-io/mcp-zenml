@@ -1,6 +1,15 @@
 # MCP Server for ZenML
 [![Trust Score](https://archestra.ai/mcp-catalog/api/badge/quality/zenml-io/mcp-zenml)](https://archestra.ai/mcp-catalog/zenml-io__mcp-zenml)
 
+> [!WARNING]
+> **This repository is scheduled for deprecation and is no longer where new ZenML MCP development happens.**
+>
+> ZenML's MCP tools and local server have moved into the core [zenml-io/zenml](https://github.com/zenml-io/zenml) repository (`src/zenml_mcp/` and the `zenml mcp` CLI command, added in [zenml#5483](https://github.com/zenml-io/zenml/pull/5483)):
+>
+> - **Local MCP server (upcoming ZenML release):** Install `pip install 'zenml[mcp]'` and run `zenml mcp`. Existing `mcp-zenml` installs (`uvx`, Docker, `.mcpb`) remain usable until that ZenML release ships and this repository is archived.
+> - **Hosted MCP server (ZenML Pro, Kitaru, and Bots):** Connect Streamable HTTP + OAuth clients to `https://mcp.zenml.io/mcp` (served by `zenml-labs-mcp`, which imports the same `zenml_mcp` package from `zenml-io/zenml`).
+> - **Contributors:** Please open feature PRs and bug fixes against [zenml-io/zenml](https://github.com/zenml-io/zenml) (`src/zenml_mcp/` or `src/zenml/cli/mcp.py`), not here.
+
 This project implements a [Model Context Protocol
 (MCP)](https://modelcontextprotocol.io/introduction) server for interacting with
 the [ZenML](https://zenml.io) API.

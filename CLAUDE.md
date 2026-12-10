@@ -2,6 +2,16 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## Repository Status — Stop Before Adding New Features
+
+**`zenml-io/mcp-zenml` is scheduled for deprecation and archival once a ZenML release ships `zenml mcp`.** Before starting any feature or bug-fix work in this repo, stop and confirm with the user whether the work belongs in `zenml-io/zenml` instead.
+
+Where ZenML MCP code now lives:
+
+- **`zenml-io/zenml` (`src/zenml_mcp/` and `src/zenml/cli/mcp.py`)**: The active source of truth for ZenML MCP tools, resources, prompts, MCP Apps views, and the local stdio `zenml mcp` CLI command (added in `zenml#5483`). `src/zenml_mcp/` never imports `zenml` core so hosted servers on other dependency versions can import it cleanly. New ZenML MCP features and fixes go in `zenml-io/zenml` on `develop`.
+- **`zenml-io/zenml-labs-mcp`**: The hosted Streamable HTTP + OAuth MCP server (`https://mcp.zenml.io/mcp`) serving ZenML, Kitaru, and Bots together. It imports `zenml_mcp` straight from `zenml-io/zenml`—it does not keep its own copy of the ZenML tools.
+- **`zenml-io/mcp-zenml` (this repo)**: Legacy standalone server (`uvx`, Docker, `.mcpb`), kept temporarily until a ZenML release ships `zenml mcp` and docs switch over. Only touch this repo for explicit maintenance/security patches on the legacy release or deprecation updates. Any change that matters going forward must land in `zenml-io/zenml` (otherwise it will be lost when this repo is archived).
+
 ## Commands
 
 ### Running and testing
