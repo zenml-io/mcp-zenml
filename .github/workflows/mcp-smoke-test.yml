@@ -31,7 +31,7 @@ jobs:
           persist-credentials: false
       
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.5"
           require-checksums: true
@@ -138,7 +138,7 @@ jobs:
       
       - name: Send Discord notification on failure
         if: always() && steps.smoke-test.outcome == 'failure'
-        uses: sarisia/actions-status-discord@74e2ad0c4e57ca8b9ba6aee75d5a7841497bbb87 # v1.16.1
+        uses: sarisia/actions-status-discord@6503b7955d5dbd166d3800b17ebdb5e0cb965443 # v1.17.1
         with:
           webhook: ${{ secrets.DISCORD_WEBHOOK }}
           title: "🚨 MCP Smoke Test Failed"
